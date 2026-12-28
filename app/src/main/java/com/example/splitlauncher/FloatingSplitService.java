@@ -1,0 +1,274 @@
+package com.example.splitlauncher;
+
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+
+public class FloatingSplitService extends Service {
+    public static boolean isRunning = false;
+
+    private WindowManager windowManager;
+    private View bubbleView;
+    private View pickerView;
+    private boolean pickerVisible = false;
+
+    private static class AppEntry {
+        final String label;
+        final String packageName;
+        AppEntry(String label, String packageName) {
+            this.label = label;
+            this.packageName = packageName;
+        }
+        @Override public String toString() { return label; }
+    }
+
+    private final List<AppEntry> installedApps = new ArrayList<>();
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        isRunning = true;
+        windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        loadLaunchableApps();
+        createFloatingBubble();
+    }
+
+    private void loadLaunchableApps() {
+        PackageManager pm = getPackageManager();
+        Intent query = new Intent(Intent.ACTION_MAIN, null);
+        query.addCategory(Intent.CATEGORY_LAUNCHER);
+
+        List<ResolveInfo> list = pm.queryIntentActivities(query, 0);
+        for (ResolveInfo info : list) {
+            String pkg = info.activityInfo.packageName;
+            if (pkg.equals(getPackageName())) continue;
+            String label = info.loadLabel(pm).toString();
+            installedApps.add(new AppEntry(label, pkg));
+        }
+
+        Collections.sort(installedApps, Comparator.comparing(a -> a.label.toLowerCase()));
+    }
+
+    private int overlayType() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            : WindowManager.LayoutParams.TYPE_PHONE;
+    }
+
+    private void createFloatingBubble() {
+        TextView bubble = new TextView(this);
+        bubble.setText("2X");
+        bubble.setTextColor(Color.WHITE);
+        bubble.setTextSize(16f);
+        bubble.setGravity(Gravity.CENTER);
+
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(Color.parseColor("#1E88E5"));
+        bubble.setBackground(bg);
+
+        int size = (int) (58 * getResources().getDisplayMetrics().density);
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+            size,
+            size,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        );
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.x = 40;
+        params.y = 300;
+
+        bubble.setOnTouchListener(new View.OnTouchListener() {
+            private int initialX, initialY;
+            private float startX, startY;
+            private boolean moved;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        initialX = params.x;
+                        initialY = params.y;
+                        startX = event.getRawX();
+                        startY = event.getRawY();
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int dx = (int) (event.getRawX() - startX);
+                        int dy = (int) (event.getRawY() - startY);
+                        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;
+                        params.x = initialX + dx;
+                        params.y = initialY + dy;
+                        windowManager.updateViewLayout(bubbleView, params);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!moved) togglePicker();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        bubbleView = bubble;
+        windowManager.addView(bubbleView, params);
+    }
+
+    private void togglePicker() {
+        if (pickerVisible) {
+            removePicker();
+        } else {
+            showPicker();
+        }
+    }
+
+    private void showPicker() {
+        if (pickerView != null) return;
+
+        float density = getResources().getDisplayMetrics().density;
+        int pad = (int) (16 * density);
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(pad, pad, pad, pad);
+
+        GradientDrawable card = new GradientDrawable();
+        card.setCornerRadius(24 * density);
+        card.setColor(Color.parseColor("#E614171F"));
+        panel.setBackground(card);
+
+        TextView title = new TextView(this);
+        title.setText("Pick 2 Apps (Top / Bottom)");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(16f);
+        panel.addView(title);
+
+        Spinner topSpinner = new Spinner(this);
+        Spinner bottomSpinner = new Spinner(this);
+        ArrayAdapter<AppEntry> adapter = new ArrayAdapter<>(
+            this, android.R.layout.simple_spinner_dropdown_item, installedApps
+        );
+        topSpinner.setAdapter(adapter);
+        bottomSpinner.setAdapter(adapter);
+
+        selectPackage(topSpinner, "com.roblox.client");
+        selectPackage(bottomSpinner, "com.facebook.katana");
+
+        panel.addView(label("Top App"));
+        panel.addView(topSpinner);
+        panel.addView(label("Bottom App"));
+        panel.addView(bottomSpinner);
+
+        Button launchBtn = new Button(this);
+        launchBtn.setText("Open Split Screen");
+        launchBtn.setOnClickListener(v -> {
+            AppEntry top = (AppEntry) topSpinner.getSelectedItem();
+            AppEntry bottom = (AppEntry) bottomSpinner.getSelectedItem();
+            if (top != null && bottom != null) {
+                launchSplit(top.packageName, bottom.packageName);
+                removePicker();
+            }
+        });
+        panel.addView(launchBtn);
+
+        Button closeAllBtn = new Button(this);
+        closeAllBtn.setText("Close Everything");
+        closeAllBtn.setOnClickListener(v -> stopSelf());
+        panel.addView(closeAllBtn);
+
+        int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.85f);
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+            width,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        );
+        params.gravity = Gravity.CENTER;
+
+        pickerView = panel;
+        windowManager.addView(pickerView, params);
+        pickerVisible = true;
+    }
+
+    private TextView label(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.LTGRAY);
+        tv.setPadding(0, 16, 0, 4);
+        return tv;
+    }
+
+    private void selectPackage(Spinner spinner, String pkg) {
+        for (int i = 0; i < installedApps.size(); i++) {
+            if (installedApps.get(i).packageName.equals(pkg)) {
+                spinner.setSelection(i);
+                return;
+            }
+        }
+    }
+
+    private void launchSplit(String topPkg, String bottomPkg) {
+        PackageManager pm = getPackageManager();
+        Intent topIntent = pm.getLaunchIntentForPackage(topPkg);
+        Intent bottomIntent = pm.getLaunchIntentForPackage(bottomPkg);
+
+        if (topIntent == null || bottomIntent == null) {
+            Toast.makeText(this, "Selected app cannot be launched", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        topIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+        bottomIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+
+        startActivity(topIntent);
+        new Handler(Looper.getMainLooper()).postDelayed(() -> startActivity(bottomIntent), 600);
+    }
+
+    private void removePicker() {
+        if (pickerView != null) {
+            windowManager.removeView(pickerView);
+            pickerView = null;
+        }
+        pickerVisible = false;
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        isRunning = false;
+        removePicker();
+        if (bubbleView != null) {
+            windowManager.removeView(bubbleView);
+            bubbleView = null;
+        }
+    }
+}
