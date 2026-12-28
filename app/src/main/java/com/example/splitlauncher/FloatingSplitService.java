@@ -1,198 +1,156 @@
 package com.example.splitlauncher;
 
+import android.app.ActivityManager;
 import android.app.Service;
-import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
-import android.database.ContentObserver;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.Editable;
-import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ListView;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.File;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 
 public class FloatingSplitService extends Service {
-    public static boolean isRunning = false;
+
+    private static final String PREFS_NAME = "split_launcher_prefs";
+    private static final String KEY_TOP_PKG = "top_pkg";
+    private static final long REBIND_CHECK_MS = 1200L;
 
     private WindowManager windowManager;
-    private WindowManager.LayoutParams bubbleParams;
     private View bubbleView;
     private View pickerView;
-    private View appPopupView;
-    private TextView a11yStatusView;
-    private boolean pickerVisible = false;
-
-    private AppEntry selectedTopApp = new AppEntry("None", "");
+    private WindowManager.LayoutParams bubbleParams;
+    private WindowManager.LayoutParams pickerParams;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private ContentObserver a11yObserver;
+    private final List<String> allPackages = new ArrayList<>();
+    private final List<String> filteredPackages = new ArrayList<>();
+    private ArrayAdapter<String> spinnerAdapter;
 
-    private final Runnable a11yPollRunnable = new Runnable() {
+    private boolean isAccessibilityConnected = false;
+    private boolean isRebinding = false;
+    private long lastToggleAttemptMs = 0L;
+
+    private final Runnable rebindWatcher = new Runnable() {
         @Override
         public void run() {
-            updateAccessibilityStatusUi();
-            if (pickerVisible) {
-                mainHandler.postDelayed(this, 1500);
+            boolean enabledInSettings = isAccessibilityEnabledInSettings();
+            if (!enabledInSettings) {
+                isAccessibilityConnected = false;
+                isRebinding = false;
+            } else if (!isAccessibilityConnected) {
+                long elapsed = System.currentTimeMillis() - lastToggleAttemptMs;
+                isRebinding = elapsed < 15000L;
+            } else {
+                isRebinding = false;
             }
+            updateAccessibilityStatusText();
+            mainHandler.postDelayed(this, REBIND_CHECK_MS);
         }
     };
 
-    private static class AppEntry {
-        final String label;
-        final String packageName;
-
-        AppEntry(String label, String packageName) {
-            this.label = label;
-            this.packageName = packageName;
-        }
-
-        boolean isNone() {
-            return packageName == null || packageName.isEmpty();
-        }
-
-        @Override
-        public String toString() {
-            return label;
-        }
-    }
-
-    private final List<AppEntry> allApps = new ArrayList<>();
-    private final List<AppEntry> filteredApps = new ArrayList<>();
-    private ArrayAdapter<AppEntry> popupAdapter;
-
-    @Override
-    public IBinder onBind(Intent intent) {
-        return null;
-    }
+    private TextView statusText;
+    private Spinner appSpinner;
+    private SharedPreferences prefs;
 
     @Override
     public void onCreate() {
         super.onCreate();
-        isRunning = true;
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
-        loadLaunchableApps();
-        registerAccessibilityWatcher();
-        createFloatingBubble();
+        loadInstalledPackages();
+        createBubbleOverlay();
+        mainHandler.post(rebindWatcher);
     }
 
-    private void loadLaunchableApps() {
-        allApps.clear();
-        allApps.add(new AppEntry("None", ""));
-
-        PackageManager pm = getPackageManager();
-        Intent query = new Intent(Intent.ACTION_MAIN, null);
-        query.addCategory(Intent.CATEGORY_LAUNCHER);
-
-        List<ResolveInfo> list = pm.queryIntentActivities(query, 0);
-        List<AppEntry> found = new ArrayList<>();
-        for (ResolveInfo info : list) {
-            String pkg = info.activityInfo.packageName;
-            if (pkg.equals(getPackageName())) continue;
-            String label = info.loadLabel(pm).toString();
-            found.add(new AppEntry(label, pkg));
-        }
-
-        Collections.sort(found, Comparator.comparing(a -> a.label.toLowerCase()));
-        allApps.addAll(found);
-
-        filteredApps.clear();
-        filteredApps.addAll(allApps);
-    }
-
-    private void registerAccessibilityWatcher() {
-        a11yObserver = new ContentObserver(mainHandler) {
-            @Override
-            public void onChange(boolean selfChange) {
-                updateAccessibilityStatusUi();
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.getAction() != null) {
+            String action = intent.getAction();
+            if ("ACTION_A11Y_CONNECTED".equals(action)) {
+                isAccessibilityConnected = true;
+                isRebinding = false;
+                updateAccessibilityStatusText();
+            } else if ("ACTION_A11Y_DISCONNECTED".equals(action)) {
+                isAccessibilityConnected = false;
+                isRebinding = isAccessibilityEnabledInSettings();
+                updateAccessibilityStatusText();
             }
-        };
-        try {
-            getContentResolver().registerContentObserver(
-                Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
-                false,
-                a11yObserver
-            );
-        } catch (Exception ignored) {
         }
+        return START_STICKY;
+    }
+
+    private void loadInstalledPackages() {
+        allPackages.clear();
+        allPackages.add("None");
+        List<android.content.pm.ApplicationInfo> apps =
+                getPackageManager().getInstalledApplications(0);
+        for (android.content.pm.ApplicationInfo info : apps) {
+            if (getPackageManager().getLaunchIntentForPackage(info.packageName) != null) {
+                allPackages.add(info.packageName);
+            }
+        }
+        filteredPackages.clear();
+        filteredPackages.addAll(allPackages);
     }
 
     private boolean isAccessibilityEnabledInSettings() {
         String enabled = Settings.Secure.getString(
-            getContentResolver(),
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        );
-        if (TextUtils.isEmpty(enabled)) return false;
-
-        ComponentName expected = new ComponentName(this, SplitAccessibilityService.class);
-        String flat = expected.flattenToString();
-        String shortFlat = expected.flattenToShortString();
-
-        TextUtils.SimpleStringSplitter splitter = new TextUtils.SimpleStringSplitter(':');
-        splitter.setString(enabled);
-        while (splitter.hasNext()) {
-            String entry = splitter.next();
-            if (entry.equalsIgnoreCase(flat) || entry.equalsIgnoreCase(shortFlat)) {
-                return true;
-            }
-        }
-        return false;
+                getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (enabled == null || enabled.isEmpty()) return false;
+        String pkg = getPackageName();
+        return enabled.contains(pkg + "/") || enabled.contains(pkg);
     }
 
-    private boolean isAccessibilityReady() {
-        return SplitAccessibilityService.instance != null || isAccessibilityEnabledInSettings();
-    }
-
-    private void updateAccessibilityStatusUi() {
-        if (a11yStatusView == null) return;
-        boolean connected = SplitAccessibilityService.instance != null;
-        boolean enabled = isAccessibilityEnabledInSettings();
-
-        if (connected) {
-            a11yStatusView.setText("Accessibility: ON (Connected)");
-            a11yStatusView.setTextColor(Color.parseColor("#66BB6A"));
-        } else if (enabled) {
-            a11yStatusView.setText("Accessibility: ON (Rebinding...)");
-            a11yStatusView.setTextColor(Color.parseColor("#FFEE58"));
+    private void updateAccessibilityStatusText() {
+        if (statusText == null) return;
+        if (isAccessibilityConnected) {
+            statusText.setText("Accessibility: ON");
+            statusText.setTextColor(Color.parseColor("#66BB6A"));
+        } else if (isRebinding) {
+            statusText.setText("Accessibility: ON (Rebinding...) — Tap to open Settings");
+            statusText.setTextColor(Color.parseColor("#FFEE58"));
         } else {
-            a11yStatusView.setText("Accessibility: OFF");
-            a11yStatusView.setTextColor(Color.parseColor("#EF5350"));
+            statusText.setText("Accessibility: OFF — Tap to open Settings");
+            statusText.setTextColor(Color.parseColor("#EF5350"));
         }
     }
 
     private int overlayType() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            : WindowManager.LayoutParams.TYPE_PHONE;
+                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
     }
 
-    private void createFloatingBubble() {
+    private void createBubbleOverlay() {
         TextView bubble = new TextView(this);
         bubble.setText("2X");
         bubble.setTextColor(Color.WHITE);
-        bubble.setTextSize(16f);
+        bubble.setTextSize(15f);
         bubble.setGravity(Gravity.CENTER);
 
         GradientDrawable bg = new GradientDrawable();
@@ -200,45 +158,44 @@ public class FloatingSplitService extends Service {
         bg.setColor(Color.parseColor("#1E88E5"));
         bubble.setBackground(bg);
 
-        int size = (int) (58 * getResources().getDisplayMetrics().density);
+        int sizePx = dp(64);
         bubbleParams = new WindowManager.LayoutParams(
-            size,
-            size,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            PixelFormat.TRANSLUCENT
-        );
+                sizePx, sizePx, overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
-        bubbleParams.x = 40;
-        bubbleParams.y = 300;
+        bubbleParams.x = dp(8);
+        bubbleParams.y = dp(180);
 
         bubble.setOnTouchListener(new View.OnTouchListener() {
             private int initialX, initialY;
-            private float startX, startY;
+            private float initialTouchX, initialTouchY;
             private boolean moved;
 
             @Override
             public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
+                switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         initialX = bubbleParams.x;
                         initialY = bubbleParams.y;
-                        startX = event.getRawX();
-                        startY = event.getRawY();
+                        initialTouchX = event.getRawX();
+                        initialTouchY = event.getRawY();
                         moved = false;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        int dx = (int) (event.getRawX() - startX);
-                        int dy = (int) (event.getRawY() - startY);
-                        if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;
-                        bubbleParams.x = initialX + dx;
-                        bubbleParams.y = initialY + dy;
-                        safeUpdateBubble();
+                        int dx = Math.round(event.getRawX() - initialTouchX);
+                        int dy = Math.round(event.getRawY() - initialTouchY);
+                        if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) {
+                            moved = true;
+                        }
+                        bubbleParams.x = Math.max(0, initialX + dx);
+                        bubbleParams.y = Math.max(0, initialY + dy);
+                        windowManager.updateViewLayout(bubbleView, bubbleParams);
                         return true;
                     case MotionEvent.ACTION_UP:
-                        clampBubbleToScreen(size);
-                        safeUpdateBubble();
-                        if (!moved) togglePicker();
+                        if (!moved) {
+                            togglePickerOverlay();
+                        }
                         return true;
                 }
                 return false;
@@ -249,241 +206,181 @@ public class FloatingSplitService extends Service {
         windowManager.addView(bubbleView, bubbleParams);
     }
 
-    private void ensureBubbleVisible() {
-        if (windowManager == null) return;
-        int size = (int) (58 * getResources().getDisplayMetrics().density);
-        clampBubbleToScreen(size);
-        if (bubbleView == null) {
-            createFloatingBubble();
-        } else {
-            try {
-                windowManager.removeView(bubbleView);
-            } catch (Exception ignored) {
-            }
-            try {
-                windowManager.addView(bubbleView, bubbleParams);
-            } catch (Exception ignored) {
-            }
+    private void togglePickerOverlay() {
+        if (pickerView != null) {
+            removePickerOverlay();
+            return;
         }
-    }
 
-    private void clampBubbleToScreen(int size) {
-        int maxX = Math.max(0, getResources().getDisplayMetrics().widthPixels - size);
-        int maxY = Math.max(0, getResources().getDisplayMetrics().heightPixels - size);
-        bubbleParams.x = Math.max(0, Math.min(bubbleParams.x, maxX));
-        bubbleParams.y = Math.max(0, Math.min(bubbleParams.y, maxY));
-    }
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
 
-    private void safeUpdateBubble() {
-        if (bubbleView != null && windowManager != null) {
-            try {
-                windowManager.updateViewLayout(bubbleView, bubbleParams);
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    private void togglePicker() {
-        if (pickerVisible) {
-            removePicker();
-        } else {
-            showPicker();
-        }
-    }
-
-    private void showPicker() {
-        if (pickerView != null) return;
-        ensureBubbleVisible();
-
-        float density = getResources().getDisplayMetrics().density;
-        int pad = (int) (16 * density);
-
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(pad, pad, pad, pad);
-
-        GradientDrawable card = new GradientDrawable();
-        card.setCornerRadius(24 * density);
-        card.setColor(Color.parseColor("#E614171F"));
-        panel.setBackground(card);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setCornerRadius(dp(12));
+        cardBg.setColor(Color.parseColor("#CC2B2B2B"));
+        card.setBackground(cardBg);
 
         TextView title = new TextView(this);
         title.setText("Pick Top App (None = Unset)");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(16f);
-        panel.addView(title);
+        title.setTextSize(17f);
+        card.addView(title);
 
-        a11yStatusView = new TextView(this);
-        a11yStatusView.setTextSize(12f);
-        a11yStatusView.setPadding(0, 6, 0, 8);
-        panel.addView(a11yStatusView);
-        updateAccessibilityStatusUi();
-
-        panel.addView(label("Top App"));
-
-        Button selectorBtn = new Button(this);
-        selectorBtn.setText(selectedTopApp.label);
-        selectorBtn.setAllCaps(false);
-        selectorBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        selectorBtn.setBackgroundColor(Color.WHITE);
-        selectorBtn.setTextColor(Color.BLACK);
-        selectorBtn.setOnClickListener(v -> openAppPopup(selectorBtn));
-        panel.addView(selectorBtn);
-
-        Button step1Btn = new Button(this);
-        step1Btn.setText("1. Launch Top + Recents");
-        step1Btn.setOnClickListener(v -> {
-            if (selectedTopApp == null || selectedTopApp.isNone()) {
-                Toast.makeText(this, "None", Toast.LENGTH_SHORT).show();
-                return;
-            }
-
-            if (!isAccessibilityReady()) {
-                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
-                openAccessibilitySettings();
-                return;
-            }
-
-            SplitAccessibilityService svc = SplitAccessibilityService.instance;
-            if (svc == null) {
-                Toast.makeText(this, "Accessibility is ON; reconnecting...", Toast.LENGTH_SHORT).show();
-                openAccessibilitySettings();
-                return;
-            }
-
-            if (!svc.launchTopAndRecents(selectedTopApp.packageName)) {
-                Toast.makeText(this, "Top app cannot be launched", Toast.LENGTH_SHORT).show();
-            } else {
-                removePicker();
-            }
+        statusText = new TextView(this);
+        statusText.setTextSize(13f);
+        statusText.setPadding(0, dp(6), 0, dp(10));
+        statusText.setOnClickListener(v -> {
+            lastToggleAttemptMs = System.currentTimeMillis();
+            isRebinding = true;
+            updateAccessibilityStatusText();
+            openAccessibilitySettings();
         });
-        panel.addView(step1Btn);
-
-        Button closeAllBtn = new Button(this);
-        closeAllBtn.setText("Exit Split / Home");
-        closeAllBtn.setOnClickListener(v -> exitSplitToHomeKeepBubble());
-        panel.addView(closeAllBtn);
-
-        int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.85f);
-        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-            width,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        );
-        params.gravity = Gravity.CENTER;
-        params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
-
-        pickerView = panel;
-        windowManager.addView(pickerView, params);
-        pickerVisible = true;
-
-        mainHandler.removeCallbacks(a11yPollRunnable);
-        mainHandler.postDelayed(a11yPollRunnable, 1500);
-    }
-
-    private void openAppPopup(Button selectorBtn) {
-        if (appPopupView != null) {
-            removeAppPopup();
-            return;
-        }
-
-        float density = getResources().getDisplayMetrics().density;
-        int pad = (int) (12 * density);
-
-        LinearLayout popup = new LinearLayout(this);
-        popup.setOrientation(LinearLayout.VERTICAL);
-        popup.setPadding(pad, pad, pad, pad);
-        popup.setBackgroundColor(Color.WHITE);
+        updateAccessibilityStatusText();
+        card.addView(statusText);
 
         EditText searchBox = new EditText(this);
-        searchBox.setHint("Search apps...");
+        searchBox.setHint("Search app or package...");
+        searchBox.setHintTextColor(Color.GRAY);
         searchBox.setTextColor(Color.BLACK);
-        searchBox.setHintTextColor(Color.DKGRAY);
+        searchBox.setBackgroundColor(Color.WHITE);
+        searchBox.setPadding(dp(10), dp(8), dp(10), dp(8));
         searchBox.setSingleLine(true);
-        popup.addView(searchBox);
+        card.addView(searchBox);
 
-        ListView listView = new ListView(this);
-        filteredApps.clear();
-        filteredApps.addAll(allApps);
-        popupAdapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, filteredApps);
-        listView.setAdapter(popupAdapter);
+        appSpinner = new Spinner(this);
+        appSpinner.setBackgroundColor(Color.WHITE);
+        spinnerAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_dropdown_item, filteredPackages);
+        appSpinner.setAdapter(spinnerAdapter);
 
-        int listHeight = (int) (getResources().getDisplayMetrics().heightPixels * 0.45f);
-        popup.addView(listView, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            listHeight
-        ));
+        String savedPkg = prefs.getString(KEY_TOP_PKG, "None");
+        int savedIdx = filteredPackages.indexOf(savedPkg);
+        if (savedIdx >= 0) appSpinner.setSelection(savedIdx);
+
+        appSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                prefs.edit().putString(KEY_TOP_PKG, filteredPackages.get(pos)).apply();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) { }
+        });
+
+        LinearLayout.LayoutParams spinnerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spinnerLp.topMargin = dp(8);
+        card.addView(appSpinner, spinnerLp);
 
         searchBox.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                filterApps(s == null ? "" : s.toString());
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override
+            public void afterTextChanged(Editable s) {
+                String q = s.toString().trim().toLowerCase();
+                filteredPackages.clear();
+                for (String pkg : allPackages) {
+                    if (pkg.equals("None") || q.isEmpty() || pkg.toLowerCase().contains(q)) {
+                        filteredPackages.add(pkg);
+                    }
+                }
+                spinnerAdapter.notifyDataSetChanged();
             }
-            @Override public void afterTextChanged(Editable s) {}
         });
 
-        listView.setOnItemClickListener((parent, view, position, id) -> {
-            AppEntry chosen = filteredApps.get(position);
-            selectedTopApp = chosen;
-            selectorBtn.setText(chosen.label);
-            removeAppPopup();
-        });
+        Button launchBtn = new Button(this);
+        launchBtn.setText("1. LAUNCH TOP + RECENTS");
+        launchBtn.setOnClickListener(v -> launchSelectedTopApp());
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnLp.topMargin = dp(12);
+        card.addView(launchBtn, btnLp);
 
-        int width = (int) (getResources().getDisplayMetrics().widthPixels * 0.80f);
-        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-            width,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        );
-        params.gravity = Gravity.CENTER;
-        params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
-
-        appPopupView = popup;
-        windowManager.addView(appPopupView, params);
-    }
-
-    private void filterApps(String query) {
-        String q = query.trim().toLowerCase();
-        filteredApps.clear();
-        filteredApps.add(new AppEntry("None", ""));
-
-        for (AppEntry entry : allApps) {
-            if (entry.isNone()) continue;
-            if (q.isEmpty()
-                || entry.label.toLowerCase().contains(q)
-                || entry.packageName.toLowerCase().contains(q)) {
-                filteredApps.add(entry);
-            }
-        }
-
-        if (popupAdapter != null) {
-            popupAdapter.notifyDataSetChanged();
-        }
-    }
-
-    private void exitSplitToHomeKeepBubble() {
-        removePicker();
-        SplitAccessibilityService svc = SplitAccessibilityService.instance;
-        if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            try {
-                svc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN);
-            } catch (Exception ignored) {
-            }
-        }
-
-        Intent home = new Intent(Intent.ACTION_MAIN);
-        home.addCategory(Intent.CATEGORY_HOME);
-        home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
+        Button exitBtn = new Button(this);
+        exitBtn.setText("EXIT SPLIT / HOME");
+        exitBtn.setOnClickListener(v -> {
+            removePickerOverlay();
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(home);
-        } catch (Exception ignored) {
-        }
+        });
+        LinearLayout.LayoutParams exitLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        exitLp.topMargin = dp(8);
+        card.addView(exitBtn, exitLp);
 
-        mainHandler.postDelayed(this::ensureBubbleVisible, 400);
+        Button clearDataBtn = new Button(this);
+        clearDataBtn.setText("CLEAR APP DATA");
+        clearDataBtn.setBackgroundColor(Color.parseColor("#C62828"));
+        clearDataBtn.setTextColor(Color.WHITE);
+        clearDataBtn.setOnClickListener(v -> clearLocalDataAndOpenAppInfo());
+        LinearLayout.LayoutParams clearLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clearLp.topMargin = dp(8);
+        card.addView(clearDataBtn, clearLp);
+
+        pickerParams = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayType(),
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT);
+        pickerParams.gravity = Gravity.CENTER;
+        pickerParams.horizontalMargin = dp(16);
+
+        pickerView = card;
+        windowManager.addView(pickerView, pickerParams);
+    }
+
+    private void clearLocalDataAndOpenAppInfo() {
+        // 1. Wipe SplitLauncher's own prefs & cache directories
+        prefs.edit().clear().commit();
+        deleteRecursive(getCacheDir());
+        if (getExternalCacheDir() != null) {
+            deleteRecursive(getExternalCacheDir());
+        }
+        isAccessibilityConnected = false;
+        isRebinding = false;
+
+        Toast.makeText(this, "Local data cleared — tap Storage > Clear data", Toast.LENGTH_LONG).show();
+        removePickerOverlay();
+
+        // 2. Open MIUI App info page so Clear data can be triggered immediately
+        Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+        intent.setData(Uri.fromParts("package", getPackageName(), null));
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(intent);
+    }
+
+    private void deleteRecursive(File target) {
+        if (target == null || !target.exists()) return;
+        if (target.isDirectory()) {
+            File[] children = target.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursive(child);
+                }
+            }
+        }
+        target.delete();
+    }
+
+    private void launchSelectedTopApp() {
+        String selected = prefs.getString(KEY_TOP_PKG, "None");
+        if ("None".equals(selected)) {
+            Toast.makeText(this, "Pick a Top App first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent launch = getPackageManager().getLaunchIntentForPackage(selected);
+        if (launch == null) {
+            Toast.makeText(this, "Cannot launch " + selected, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+        startActivity(launch);
+        removePickerOverlay();
     }
 
     private void openAccessibilitySettings() {
@@ -492,58 +389,35 @@ public class FloatingSplitService extends Service {
         startActivity(intent);
     }
 
-    private TextView label(String text) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.LTGRAY);
-        tv.setPadding(0, 16, 0, 4);
-        return tv;
-    }
-
-    private void removeAppPopup() {
-        if (appPopupView != null && windowManager != null) {
-            try {
-                windowManager.removeView(appPopupView);
-            } catch (Exception ignored) {
-            }
-            appPopupView = null;
-            popupAdapter = null;
-        }
-    }
-
-    private void removePicker() {
-        mainHandler.removeCallbacks(a11yPollRunnable);
-        removeAppPopup();
-        if (pickerView != null && windowManager != null) {
+    private void removePickerOverlay() {
+        if (pickerView != null) {
             try {
                 windowManager.removeView(pickerView);
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) { }
             pickerView = null;
+            statusText = null;
         }
-        a11yStatusView = null;
-        pickerVisible = false;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     @Override
     public void onDestroy() {
-        super.onDestroy();
-        isRunning = false;
-        mainHandler.removeCallbacksAndMessages(null);
-        if (a11yObserver != null) {
-            try {
-                getContentResolver().unregisterContentObserver(a11yObserver);
-            } catch (Exception ignored) {
-            }
-            a11yObserver = null;
-        }
-        removePicker();
-        if (bubbleView != null && windowManager != null) {
+        mainHandler.removeCallbacks(rebindWatcher);
+        removePickerOverlay();
+        if (bubbleView != null) {
             try {
                 windowManager.removeView(bubbleView);
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) { }
             bubbleView = null;
         }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
     }
 }
