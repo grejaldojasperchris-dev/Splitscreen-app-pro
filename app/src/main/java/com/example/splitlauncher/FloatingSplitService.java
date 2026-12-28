@@ -1,21 +1,29 @@
 package com.example.splitlauncher;
 
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.database.ContentObserver;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -33,7 +41,21 @@ public class FloatingSplitService extends Service {
     private WindowManager.LayoutParams bubbleParams;
     private View bubbleView;
     private View pickerView;
+    private TextView a11yStatusView;
     private boolean pickerVisible = false;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private ContentObserver a11yObserver;
+
+    private final Runnable a11yPollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            updateAccessibilityStatusUi();
+            if (pickerVisible) {
+                mainHandler.postDelayed(this, 1500);
+            }
+        }
+    };
 
     private static class AppEntry {
         final String label;
@@ -54,7 +76,9 @@ public class FloatingSplitService extends Service {
         }
     }
 
-    private final List<AppEntry> installedApps = new ArrayList<>();
+    private final List<AppEntry> allApps = new ArrayList<>();
+    private final List<AppEntry> filteredApps = new ArrayList<>();
+    private ArrayAdapter<AppEntry> spinnerAdapter;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -67,12 +91,13 @@ public class FloatingSplitService extends Service {
         isRunning = true;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         loadLaunchableApps();
+        registerAccessibilityWatcher();
         createFloatingBubble();
     }
 
     private void loadLaunchableApps() {
-        installedApps.clear();
-        installedApps.add(new AppEntry("None", ""));
+        allApps.clear();
+        allApps.add(new AppEntry("None", ""));
 
         PackageManager pm = getPackageManager();
         Intent query = new Intent(Intent.ACTION_MAIN, null);
@@ -88,7 +113,70 @@ public class FloatingSplitService extends Service {
         }
 
         Collections.sort(found, Comparator.comparing(a -> a.label.toLowerCase()));
-        installedApps.addAll(found);
+        allApps.addAll(found);
+
+        filteredApps.clear();
+        filteredApps.addAll(allApps);
+    }
+
+    private void registerAccessibilityWatcher() {
+        a11yObserver = new ContentObserver(mainHandler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                updateAccessibilityStatusUi();
+            }
+        };
+        try {
+            getContentResolver().registerContentObserver(
+                Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES),
+                false,
+                a11yObserver
+            );
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean isAccessibilityEnabledInSettings() {
+        String enabled = Settings.Secure.getString(
+            getContentResolver(),
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        );
+        if (TextUtils.isEmpty(enabled)) return false;
+
+        ComponentName expected = new ComponentName(this, SplitAccessibilityService.class);
+        String flat = expected.flattenToString();
+        String shortFlat = expected.flattenToShortString();
+
+        TextUtils.SimpleStringSplitter splitter = new TextUtils.SimpleStringSplitter(':');
+        splitter.setString(enabled);
+        while (splitter.hasNext()) {
+            String entry = splitter.next();
+            if (entry.equalsIgnoreCase(flat) || entry.equalsIgnoreCase(shortFlat)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isAccessibilityReady() {
+        return SplitAccessibilityService.instance != null || isAccessibilityEnabledInSettings();
+    }
+
+    private void updateAccessibilityStatusUi() {
+        if (a11yStatusView == null) return;
+        boolean connected = SplitAccessibilityService.instance != null;
+        boolean enabled = isAccessibilityEnabledInSettings();
+
+        if (connected) {
+            a11yStatusView.setText("Accessibility: ON (Connected)");
+            a11yStatusView.setTextColor(Color.parseColor("#66BB6A"));
+        } else if (enabled) {
+            a11yStatusView.setText("Accessibility: ON (Rebinding...)");
+            a11yStatusView.setTextColor(Color.parseColor("#FFEE58"));
+        } else {
+            a11yStatusView.setText("Accessibility: OFF");
+            a11yStatusView.setTextColor(Color.parseColor("#EF5350"));
+        }
     }
 
     private int overlayType() {
@@ -114,8 +202,7 @@ public class FloatingSplitService extends Service {
             size,
             size,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
         );
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
@@ -143,9 +230,11 @@ public class FloatingSplitService extends Service {
                         if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;
                         bubbleParams.x = initialX + dx;
                         bubbleParams.y = initialY + dy;
-                        windowManager.updateViewLayout(bubbleView, bubbleParams);
+                        safeUpdateBubble();
                         return true;
                     case MotionEvent.ACTION_UP:
+                        clampBubbleToScreen(size);
+                        safeUpdateBubble();
                         if (!moved) togglePicker();
                         return true;
                 }
@@ -155,6 +244,22 @@ public class FloatingSplitService extends Service {
 
         bubbleView = bubble;
         windowManager.addView(bubbleView, bubbleParams);
+    }
+
+    private void clampBubbleToScreen(int size) {
+        int maxX = Math.max(0, getResources().getDisplayMetrics().widthPixels - size);
+        int maxY = Math.max(0, getResources().getDisplayMetrics().heightPixels - size);
+        bubbleParams.x = Math.max(0, Math.min(bubbleParams.x, maxX));
+        bubbleParams.y = Math.max(0, Math.min(bubbleParams.y, maxY));
+    }
+
+    private void safeUpdateBubble() {
+        if (bubbleView != null && windowManager != null) {
+            try {
+                windowManager.updateViewLayout(bubbleView, bubbleParams);
+            } catch (Exception ignored) {
+            }
+        }
     }
 
     private void togglePicker() {
@@ -186,12 +291,33 @@ public class FloatingSplitService extends Service {
         title.setTextSize(16f);
         panel.addView(title);
 
+        a11yStatusView = new TextView(this);
+        a11yStatusView.setTextSize(12f);
+        a11yStatusView.setPadding(0, 6, 0, 8);
+        panel.addView(a11yStatusView);
+        updateAccessibilityStatusUi();
+
+        EditText searchBox = new EditText(this);
+        searchBox.setHint("Search apps...");
+        searchBox.setHintTextColor(Color.GRAY);
+        searchBox.setTextColor(Color.WHITE);
+        searchBox.setSingleLine(true);
+        panel.addView(searchBox);
+
         Spinner topSpinner = new Spinner(this);
-        ArrayAdapter<AppEntry> adapter = new ArrayAdapter<>(
-            this, android.R.layout.simple_spinner_dropdown_item, installedApps
+        spinnerAdapter = new ArrayAdapter<>(
+            this, android.R.layout.simple_spinner_dropdown_item, filteredApps
         );
-        topSpinner.setAdapter(adapter);
+        topSpinner.setAdapter(spinnerAdapter);
         topSpinner.setSelection(0);
+
+        searchBox.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                filterApps(s == null ? "" : s.toString(), topSpinner);
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
 
         panel.addView(label("Top App"));
         panel.addView(topSpinner);
@@ -205,8 +331,18 @@ public class FloatingSplitService extends Service {
                 return;
             }
 
-            SplitAccessibilityService svc = requireService();
-            if (svc == null) return;
+            if (!isAccessibilityReady()) {
+                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
+                openAccessibilitySettings();
+                return;
+            }
+
+            SplitAccessibilityService svc = SplitAccessibilityService.instance;
+            if (svc == null) {
+                Toast.makeText(this, "Accessibility is ON; reconnecting...", Toast.LENGTH_SHORT).show();
+                openAccessibilitySettings();
+                return;
+            }
 
             if (!svc.launchTopAndRecents(top.packageName)) {
                 Toast.makeText(this, "Top app cannot be launched", Toast.LENGTH_SHORT).show();
@@ -230,19 +366,34 @@ public class FloatingSplitService extends Service {
             PixelFormat.TRANSLUCENT
         );
         params.gravity = Gravity.CENTER;
+        params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
 
         pickerView = panel;
         windowManager.addView(pickerView, params);
         pickerVisible = true;
+
+        mainHandler.removeCallbacks(a11yPollRunnable);
+        mainHandler.postDelayed(a11yPollRunnable, 1500);
     }
 
-    private SplitAccessibilityService requireService() {
-        SplitAccessibilityService svc = SplitAccessibilityService.instance;
-        if (svc == null) {
-            Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
-            openAccessibilitySettings();
+    private void filterApps(String query, Spinner spinner) {
+        String q = query.trim().toLowerCase();
+        filteredApps.clear();
+        filteredApps.add(new AppEntry("None", ""));
+
+        for (AppEntry entry : allApps) {
+            if (entry.isNone()) continue;
+            if (q.isEmpty()
+                || entry.label.toLowerCase().contains(q)
+                || entry.packageName.toLowerCase().contains(q)) {
+                filteredApps.add(entry);
+            }
         }
-        return svc;
+
+        if (spinnerAdapter != null) {
+            spinnerAdapter.notifyDataSetChanged();
+        }
+        spinner.setSelection(0);
     }
 
     private void openAccessibilitySettings() {
@@ -260,10 +411,16 @@ public class FloatingSplitService extends Service {
     }
 
     private void removePicker() {
-        if (pickerView != null) {
-            windowManager.removeView(pickerView);
+        mainHandler.removeCallbacks(a11yPollRunnable);
+        if (pickerView != null && windowManager != null) {
+            try {
+                windowManager.removeView(pickerView);
+            } catch (Exception ignored) {
+            }
             pickerView = null;
         }
+        a11yStatusView = null;
+        spinnerAdapter = null;
         pickerVisible = false;
     }
 
@@ -271,9 +428,20 @@ public class FloatingSplitService extends Service {
     public void onDestroy() {
         super.onDestroy();
         isRunning = false;
+        mainHandler.removeCallbacksAndMessages(null);
+        if (a11yObserver != null) {
+            try {
+                getContentResolver().unregisterContentObserver(a11yObserver);
+            } catch (Exception ignored) {
+            }
+            a11yObserver = null;
+        }
         removePicker();
-        if (bubbleView != null) {
-            windowManager.removeView(bubbleView);
+        if (bubbleView != null && windowManager != null) {
+            try {
+                windowManager.removeView(bubbleView);
+            } catch (Exception ignored) {
+            }
             bubbleView = null;
         }
     }
