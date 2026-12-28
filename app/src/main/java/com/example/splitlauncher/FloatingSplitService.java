@@ -8,9 +8,7 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
-import android.os.Handler;
 import android.os.IBinder;
-import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -32,12 +30,10 @@ public class FloatingSplitService extends Service {
     public static boolean isRunning = false;
 
     private WindowManager windowManager;
+    private WindowManager.LayoutParams bubbleParams;
     private View bubbleView;
     private View pickerView;
     private boolean pickerVisible = false;
-    private boolean launchingSequence = false;
-
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private static class AppEntry {
         final String label;
@@ -114,16 +110,17 @@ public class FloatingSplitService extends Service {
         bubble.setBackground(bg);
 
         int size = (int) (58 * getResources().getDisplayMetrics().density);
-        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+        bubbleParams = new WindowManager.LayoutParams(
             size,
             size,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         );
-        params.gravity = Gravity.TOP | Gravity.START;
-        params.x = 40;
-        params.y = 300;
+        bubbleParams.gravity = Gravity.TOP | Gravity.START;
+        bubbleParams.x = 40;
+        bubbleParams.y = 300;
 
         bubble.setOnTouchListener(new View.OnTouchListener() {
             private int initialX, initialY;
@@ -134,8 +131,8 @@ public class FloatingSplitService extends Service {
             public boolean onTouch(View v, MotionEvent event) {
                 switch (event.getAction()) {
                     case MotionEvent.ACTION_DOWN:
-                        initialX = params.x;
-                        initialY = params.y;
+                        initialX = bubbleParams.x;
+                        initialY = bubbleParams.y;
                         startX = event.getRawX();
                         startY = event.getRawY();
                         moved = false;
@@ -144,9 +141,9 @@ public class FloatingSplitService extends Service {
                         int dx = (int) (event.getRawX() - startX);
                         int dy = (int) (event.getRawY() - startY);
                         if (Math.abs(dx) > 10 || Math.abs(dy) > 10) moved = true;
-                        params.x = initialX + dx;
-                        params.y = initialY + dy;
-                        windowManager.updateViewLayout(bubbleView, params);
+                        bubbleParams.x = initialX + dx;
+                        bubbleParams.y = initialY + dy;
+                        windowManager.updateViewLayout(bubbleView, bubbleParams);
                         return true;
                     case MotionEvent.ACTION_UP:
                         if (!moved) togglePicker();
@@ -157,7 +154,7 @@ public class FloatingSplitService extends Service {
         });
 
         bubbleView = bubble;
-        windowManager.addView(bubbleView, params);
+        windowManager.addView(bubbleView, bubbleParams);
     }
 
     private void togglePicker() {
@@ -184,33 +181,27 @@ public class FloatingSplitService extends Service {
         panel.setBackground(card);
 
         TextView title = new TextView(this);
-        title.setText("Pick Apps (None = Unset)");
+        title.setText("Pick Top App (None = Unset)");
         title.setTextColor(Color.WHITE);
         title.setTextSize(16f);
         panel.addView(title);
 
         Spinner topSpinner = new Spinner(this);
-        Spinner bottomSpinner = new Spinner(this);
         ArrayAdapter<AppEntry> adapter = new ArrayAdapter<>(
             this, android.R.layout.simple_spinner_dropdown_item, installedApps
         );
         topSpinner.setAdapter(adapter);
-        bottomSpinner.setAdapter(adapter);
-
         topSpinner.setSelection(0);
-        bottomSpinner.setSelection(0);
 
         panel.addView(label("Top App"));
         panel.addView(topSpinner);
-        panel.addView(label("Bottom App"));
-        panel.addView(bottomSpinner);
 
         Button step1Btn = new Button(this);
         step1Btn.setText("1. Launch Top + Recents");
         step1Btn.setOnClickListener(v -> {
             AppEntry top = (AppEntry) topSpinner.getSelectedItem();
             if (top == null || top.isNone()) {
-                Toast.makeText(this, "Top App is None", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "None", Toast.LENGTH_SHORT).show();
                 return;
             }
 
@@ -224,52 +215,6 @@ public class FloatingSplitService extends Service {
             }
         });
         panel.addView(step1Btn);
-
-        Button step2Btn = new Button(this);
-        step2Btn.setText("2. Launch Bottom Adjacent");
-        step2Btn.setOnClickListener(v -> {
-            AppEntry bottom = (AppEntry) bottomSpinner.getSelectedItem();
-            if (bottom == null || bottom.isNone()) {
-                Toast.makeText(this, "Bottom App is None", Toast.LENGTH_SHORT).show();
-                return;
-            }
-
-            SplitAccessibilityService svc = requireService();
-            if (svc == null) return;
-
-            if (!svc.launchBottomAdjacent(bottom.packageName)) {
-                Toast.makeText(this, "Bottom app cannot be launched", Toast.LENGTH_SHORT).show();
-            } else {
-                removePicker();
-            }
-        });
-        panel.addView(step2Btn);
-
-        Button openBothBtn = new Button(this);
-        openBothBtn.setText("Open Both (Start Split)");
-        openBothBtn.setOnClickListener(v -> {
-            if (launchingSequence) return;
-
-            AppEntry top = (AppEntry) topSpinner.getSelectedItem();
-            boolean hasTop = top != null && !top.isNone();
-
-            if (!hasTop) {
-                Toast.makeText(this, "Pick a Top App first (None)", Toast.LENGTH_SHORT).show();
-                return;
-            }
-
-            SplitAccessibilityService svc = requireService();
-            if (svc == null) return;
-
-            launchingSequence = true;
-            mainHandler.removeCallbacksAndMessages(null);
-            removePicker();
-
-            svc.launchTopAndRecents(top.packageName);
-            Toast.makeText(this, "Dock top in Recents, then tap 2. Launch Bottom", Toast.LENGTH_LONG).show();
-            launchingSequence = false;
-        });
-        panel.addView(openBothBtn);
 
         Button closeAllBtn = new Button(this);
         closeAllBtn.setText("Close Everything");
@@ -326,8 +271,6 @@ public class FloatingSplitService extends Service {
     public void onDestroy() {
         super.onDestroy();
         isRunning = false;
-        launchingSequence = false;
-        mainHandler.removeCallbacksAndMessages(null);
         removePicker();
         if (bubbleView != null) {
             windowManager.removeView(bubbleView);
