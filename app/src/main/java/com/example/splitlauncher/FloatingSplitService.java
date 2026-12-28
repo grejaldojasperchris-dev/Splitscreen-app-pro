@@ -1,6 +1,5 @@
 package com.example.splitlauncher;
 
-import android.app.ActivityOptions;
 import android.app.Service;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -9,7 +8,6 @@ import android.content.pm.ResolveInfo;
 import android.database.ContentObserver;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
-import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
@@ -26,7 +24,6 @@ import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -45,8 +42,6 @@ public class FloatingSplitService extends Service {
     private View bubbleView;
     private View pickerView;
     private View appPopupView;
-    private View floatingAppWindow;
-    private WindowManager.LayoutParams floatingAppParams;
     private TextView a11yStatusView;
     private boolean pickerVisible = false;
 
@@ -364,17 +359,33 @@ public class FloatingSplitService extends Service {
         });
         panel.addView(step1Btn);
 
-        // NEW: Open chosen app in a draggable, resizable floating window
         Button floatingWinBtn = new Button(this);
-        floatingWinBtn.setText("2. Floating Window (Drag & Resize)");
+        floatingWinBtn.setText("2. Floating Window (MIUI)");
         floatingWinBtn.setAllCaps(false);
         floatingWinBtn.setOnClickListener(v -> {
             if (selectedTopApp == null || selectedTopApp.isNone()) {
                 Toast.makeText(this, "Pick an app first", Toast.LENGTH_SHORT).show();
                 return;
             }
-            removePicker();
-            openFloatingAppWindow(selectedTopApp);
+
+            if (!isAccessibilityReady()) {
+                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
+                openAccessibilitySettings();
+                return;
+            }
+
+            SplitAccessibilityService svc = SplitAccessibilityService.instance;
+            if (svc == null) {
+                Toast.makeText(this, "Accessibility is ON; reconnecting...", Toast.LENGTH_SHORT).show();
+                openAccessibilitySettings();
+                return;
+            }
+
+            if (!svc.launchInFloatingWindow(selectedTopApp.packageName)) {
+                Toast.makeText(this, "Cannot launch app", Toast.LENGTH_SHORT).show();
+            } else {
+                removePicker();
+            }
         });
         panel.addView(floatingWinBtn);
 
@@ -400,316 +411,6 @@ public class FloatingSplitService extends Service {
 
         mainHandler.removeCallbacks(a11yPollRunnable);
         mainHandler.postDelayed(a11yPollRunnable, 1500);
-    }
-
-    // NEW: Draggable & side-by-side resizable floating window
-    private void openFloatingAppWindow(AppEntry app) {
-        removeFloatingAppWindow();
-
-        float density = getResources().getDisplayMetrics().density;
-        int screenW = getResources().getDisplayMetrics().widthPixels;
-        int screenH = getResources().getDisplayMetrics().heightPixels;
-        int initialW = (int) (screenW * 0.72f);
-        int initialH = (int) (screenH * 0.42f);
-        int minW = (int) (180 * density);
-        int minH = (int) (140 * density);
-        int edgeThickness = (int) (16 * density);
-
-        FrameLayout root = new FrameLayout(this);
-
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setCornerRadius(14 * density);
-        cardBg.setColor(Color.parseColor("#F0181C26"));
-        cardBg.setStroke((int) (2 * density), Color.parseColor("#42A5F5"));
-        content.setBackground(cardBg);
-
-        // Header bar (drag here)
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setBackgroundColor(Color.parseColor("#1E88E5"));
-        int hPad = (int) (10 * density);
-        header.setPadding(hPad, (int) (6 * density), hPad, (int) (6 * density));
-
-        TextView headerTitle = new TextView(this);
-        headerTitle.setText(app.label);
-        headerTitle.setTextColor(Color.WHITE);
-        headerTitle.setTextSize(14f);
-        headerTitle.setSingleLine(true);
-        headerTitle.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
-            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-        );
-        header.addView(headerTitle, titleParams);
-
-        TextView closeBtn = new TextView(this);
-        closeBtn.setText(" X ");
-        closeBtn.setTextColor(Color.WHITE);
-        closeBtn.setTextSize(15f);
-        closeBtn.setPadding(hPad, 0, 0, 0);
-        closeBtn.setOnClickListener(v -> removeFloatingAppWindow());
-        header.addView(closeBtn);
-
-        content.addView(header, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ));
-
-        // Body area
-        LinearLayout body = new LinearLayout(this);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.setGravity(Gravity.CENTER);
-        body.setPadding(hPad, hPad, hPad, hPad);
-
-        TextView info = new TextView(this);
-        info.setText(app.packageName + "\nDrag top bar • Grab left/right/bottom edges to resize");
-        info.setTextColor(Color.LTGRAY);
-        info.setTextSize(12f);
-        info.setGravity(Gravity.CENTER);
-        body.addView(info);
-
-        Button launchBtn = new Button(this);
-        launchBtn.setText("Launch " + app.label);
-        launchBtn.setAllCaps(false);
-        launchBtn.setOnClickListener(v -> launchAppInBounds(app.packageName));
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        );
-        btnLp.topMargin = (int) (10 * density);
-        body.addView(launchBtn, btnLp);
-
-        content.addView(body, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            0,
-            1f
-        ));
-
-        root.addView(content, new FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ));
-
-        // Right resize edge
-        View rightEdge = new View(this);
-        rightEdge.setBackgroundColor(Color.TRANSPARENT);
-        FrameLayout.LayoutParams rightLp = new FrameLayout.LayoutParams(
-            edgeThickness, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END
-        );
-        root.addView(rightEdge, rightLp);
-
-        // Left resize edge
-        View leftEdge = new View(this);
-        leftEdge.setBackgroundColor(Color.TRANSPARENT);
-        FrameLayout.LayoutParams leftLp = new FrameLayout.LayoutParams(
-            edgeThickness, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START
-        );
-        root.addView(leftEdge, leftLp);
-
-        // Bottom resize edge
-        View bottomEdge = new View(this);
-        bottomEdge.setBackgroundColor(Color.TRANSPARENT);
-        FrameLayout.LayoutParams bottomLp = new FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, edgeThickness, Gravity.BOTTOM
-        );
-        root.addView(bottomEdge, bottomLp);
-
-        // Visible bottom-right corner handle
-        View cornerHandle = new View(this);
-        GradientDrawable handleBg = new GradientDrawable();
-        handleBg.setColor(Color.parseColor("#42A5F5"));
-        handleBg.setCornerRadius(6 * density);
-        cornerHandle.setBackground(handleBg);
-        int cornerSize = (int) (22 * density);
-        FrameLayout.LayoutParams cornerLp = new FrameLayout.LayoutParams(
-            cornerSize, cornerSize, Gravity.BOTTOM | Gravity.END
-        );
-        root.addView(cornerHandle, cornerLp);
-
-        floatingAppParams = new WindowManager.LayoutParams(
-            initialW,
-            initialH,
-            overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        );
-        floatingAppParams.gravity = Gravity.TOP | Gravity.START;
-        floatingAppParams.x = (screenW - initialW) / 2;
-        floatingAppParams.y = (screenH - initialH) / 3;
-
-        // Drag via header
-        header.setOnTouchListener(new View.OnTouchListener() {
-            private int startX, startY;
-            private float touchX, touchY;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startX = floatingAppParams.x;
-                        startY = floatingAppParams.y;
-                        touchX = event.getRawX();
-                        touchY = event.getRawY();
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        floatingAppParams.x = Math.max(0, startX + (int) (event.getRawX() - touchX));
-                        floatingAppParams.y = Math.max(0, startY + (int) (event.getRawY() - touchY));
-                        safeUpdateFloatingApp();
-                        return true;
-                }
-                return false;
-            }
-        });
-
-        // Resize right side
-        rightEdge.setOnTouchListener(new View.OnTouchListener() {
-            private int startW;
-            private float touchX;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startW = floatingAppParams.width;
-                        touchX = event.getRawX();
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        int newW = startW + (int) (event.getRawX() - touchX);
-                        floatingAppParams.width = Math.max(minW, Math.min(screenW, newW));
-                        safeUpdateFloatingApp();
-                        return true;
-                }
-                return false;
-            }
-        });
-
-        // Resize left side
-        leftEdge.setOnTouchListener(new View.OnTouchListener() {
-            private int startW, startX;
-            private float touchX;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startW = floatingAppParams.width;
-                        startX = floatingAppParams.x;
-                        touchX = event.getRawX();
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        int dx = (int) (event.getRawX() - touchX);
-                        int newW = Math.max(minW, Math.min(screenW, startW - dx));
-                        int actualDx = startW - newW;
-                        floatingAppParams.width = newW;
-                        floatingAppParams.x = Math.max(0, startX + actualDx);
-                        safeUpdateFloatingApp();
-                        return true;
-                }
-                return false;
-            }
-        });
-
-        // Resize bottom edge
-        bottomEdge.setOnTouchListener(new View.OnTouchListener() {
-            private int startH;
-            private float touchY;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startH = floatingAppParams.height;
-                        touchY = event.getRawY();
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        int newH = startH + (int) (event.getRawY() - touchY);
-                        floatingAppParams.height = Math.max(minH, Math.min(screenH, newH));
-                        safeUpdateFloatingApp();
-                        return true;
-                }
-                return false;
-            }
-        });
-
-        // Resize both width & height from corner handle
-        cornerHandle.setOnTouchListener(new View.OnTouchListener() {
-            private int startW, startH;
-            private float touchX, touchY;
-
-            @Override
-            public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getAction()) {
-                    case MotionEvent.ACTION_DOWN:
-                        startW = floatingAppParams.width;
-                        startH = floatingAppParams.height;
-                        touchX = event.getRawX();
-                        touchY = event.getRawY();
-                        return true;
-                    case MotionEvent.ACTION_MOVE:
-                        int newW = startW + (int) (event.getRawX() - touchX);
-                        int newH = startH + (int) (event.getRawY() - touchY);
-                        floatingAppParams.width = Math.max(minW, Math.min(screenW, newW));
-                        floatingAppParams.height = Math.max(minH, Math.min(screenH, newH));
-                        safeUpdateFloatingApp();
-                        return true;
-                }
-                return false;
-            }
-        });
-
-        floatingAppWindow = root;
-        windowManager.addView(floatingAppWindow, floatingAppParams);
-    }
-
-    private void launchAppInBounds(String packageName) {
-        Intent intent = getPackageManager().getLaunchIntentForPackage(packageName);
-        if (intent == null) {
-            Toast.makeText(this, "Cannot launch app", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && floatingAppParams != null) {
-                ActivityOptions options = ActivityOptions.makeBasic();
-                Rect bounds = new Rect(
-                    floatingAppParams.x,
-                    floatingAppParams.y,
-                    floatingAppParams.x + floatingAppParams.width,
-                    floatingAppParams.y + floatingAppParams.height
-                );
-                options.setLaunchBounds(bounds);
-                startActivity(intent, options.toBundle());
-            } else {
-                startActivity(intent);
-            }
-        } catch (Exception e) {
-            startActivity(intent);
-        }
-    }
-
-    private void safeUpdateFloatingApp() {
-        if (floatingAppWindow != null && floatingAppParams != null && windowManager != null) {
-            try {
-                windowManager.updateViewLayout(floatingAppWindow, floatingAppParams);
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    private void removeFloatingAppWindow() {
-        if (floatingAppWindow != null && windowManager != null) {
-            try {
-                windowManager.removeView(floatingAppWindow);
-            } catch (Exception ignored) {
-            }
-            floatingAppWindow = null;
-            floatingAppParams = null;
-        }
     }
 
     private void openAppPopup(Button selectorBtn) {
@@ -796,7 +497,6 @@ public class FloatingSplitService extends Service {
 
     private void exitSplitToHomeKeepBubble() {
         removePicker();
-        removeFloatingAppWindow();
         SplitAccessibilityService svc = SplitAccessibilityService.instance;
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
@@ -868,7 +568,6 @@ public class FloatingSplitService extends Service {
             a11yObserver = null;
         }
         removePicker();
-        removeFloatingAppWindow();
         if (bubbleView != null && windowManager != null) {
             try {
                 windowManager.removeView(bubbleView);
