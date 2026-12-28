@@ -9,6 +9,7 @@ import android.database.ContentObserver;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -18,12 +19,19 @@ import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -37,11 +45,19 @@ import java.util.List;
 public class FloatingSplitService extends Service {
     public static boolean isRunning = false;
 
+    private static final String CHROME_PKG = "com.android.chrome";
+    private static final String DEFAULT_URL = "https://www.google.com";
+
     private WindowManager windowManager;
     private WindowManager.LayoutParams bubbleParams;
     private View bubbleView;
     private View pickerView;
     private View appPopupView;
+
+    private View chromeWindowView;
+    private WindowManager.LayoutParams chromeWindowParams;
+    private WebView chromeWebView;
+
     private TextView a11yStatusView;
     private boolean pickerVisible = false;
 
@@ -359,35 +375,18 @@ public class FloatingSplitService extends Service {
         });
         panel.addView(step1Btn);
 
-        Button floatingWinBtn = new Button(this);
-        floatingWinBtn.setText("2. Floating Window (MIUI)");
-        floatingWinBtn.setAllCaps(false);
-        floatingWinBtn.setOnClickListener(v -> {
-            if (selectedTopApp == null || selectedTopApp.isNone()) {
-                Toast.makeText(this, "Pick an app first", Toast.LENGTH_SHORT).show();
+        Button chromeWindowBtn = new Button(this);
+        chromeWindowBtn.setText("2. Chrome Floating Window");
+        chromeWindowBtn.setAllCaps(false);
+        chromeWindowBtn.setOnClickListener(v -> {
+            if (selectedTopApp == null || !CHROME_PKG.equals(selectedTopApp.packageName)) {
+                Toast.makeText(this, "Pick Chrome first", Toast.LENGTH_SHORT).show();
                 return;
             }
-
-            if (!isAccessibilityReady()) {
-                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
-                openAccessibilitySettings();
-                return;
-            }
-
-            SplitAccessibilityService svc = SplitAccessibilityService.instance;
-            if (svc == null) {
-                Toast.makeText(this, "Accessibility is ON; reconnecting...", Toast.LENGTH_SHORT).show();
-                openAccessibilitySettings();
-                return;
-            }
-
-            if (!svc.launchInFloatingWindow(selectedTopApp.packageName)) {
-                Toast.makeText(this, "Cannot launch app", Toast.LENGTH_SHORT).show();
-            } else {
-                removePicker();
-            }
+            removePicker();
+            openChromeFloatingWindow(DEFAULT_URL);
         });
-        panel.addView(floatingWinBtn);
+        panel.addView(chromeWindowBtn);
 
         Button closeAllBtn = new Button(this);
         closeAllBtn.setText("Exit Split / Home");
@@ -411,6 +410,340 @@ public class FloatingSplitService extends Service {
 
         mainHandler.removeCallbacks(a11yPollRunnable);
         mainHandler.postDelayed(a11yPollRunnable, 1500);
+    }
+
+    private void openChromeFloatingWindow(String initialUrl) {
+        removeChromeFloatingWindow();
+
+        float density = getResources().getDisplayMetrics().density;
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int initialW = (int) (screenW * 0.85f);
+        int initialH = (int) (screenH * 0.45f);
+        int minW = (int) (200 * density);
+        int minH = (int) (180 * density);
+        int edgeThickness = (int) (14 * density);
+
+        FrameLayout root = new FrameLayout(this);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setCornerRadius(14 * density);
+        cardBg.setColor(Color.parseColor("#14171F"));
+        cardBg.setStroke((int) (2 * density), Color.parseColor("#42A5F5"));
+        card.setBackground(cardBg);
+
+        // Header bar (drag here)
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackgroundColor(Color.parseColor("#1E88E5"));
+        int hPad = (int) (8 * density);
+        header.setPadding(hPad, (int) (5 * density), hPad, (int) (5 * density));
+
+        TextView title = new TextView(this);
+        title.setText("Chrome");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(13f);
+        header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView backBtn = new TextView(this);
+        backBtn.setText(" < ");
+        backBtn.setTextColor(Color.WHITE);
+        backBtn.setTextSize(14f);
+        backBtn.setOnClickListener(v -> {
+            if (chromeWebView != null && chromeWebView.canGoBack()) chromeWebView.goBack();
+        });
+        header.addView(backBtn);
+
+        TextView extBtn = new TextView(this);
+        extBtn.setText(" App ");
+        extBtn.setTextColor(Color.WHITE);
+        extBtn.setTextSize(12f);
+        extBtn.setOnClickListener(v -> openUrlInRealChrome(
+            chromeWebView != null && chromeWebView.getUrl() != null ? chromeWebView.getUrl() : initialUrl
+        ));
+        header.addView(extBtn);
+
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText(" X ");
+        closeBtn.setTextColor(Color.WHITE);
+        closeBtn.setTextSize(14f);
+        closeBtn.setOnClickListener(v -> removeChromeFloatingWindow());
+        header.addView(closeBtn);
+
+        card.addView(header);
+
+        // URL bar
+        EditText urlInput = new EditText(this);
+        urlInput.setText(initialUrl);
+        urlInput.setSingleLine(true);
+        urlInput.setTextSize(12f);
+        urlInput.setTextColor(Color.WHITE);
+        urlInput.setBackgroundColor(Color.parseColor("#222834"));
+        urlInput.setPadding(hPad, (int) (4 * density), hPad, (int) (4 * density));
+        urlInput.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO
+                || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
+                loadNormalizedUrl(urlInput.getText().toString());
+                setChromeWindowFocusable(false);
+                return true;
+            }
+            return false;
+        });
+        urlInput.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                setChromeWindowFocusable(true);
+            }
+            return false;
+        });
+        card.addView(urlInput);
+
+        // WebView inside floating window
+        chromeWebView = new WebView(this);
+        WebSettings settings = chromeWebView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+
+        chromeWebView.setWebChromeClient(new WebChromeClient());
+        chromeWebView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (url != null) urlInput.setText(url);
+            }
+        });
+        chromeWebView.loadUrl(initialUrl);
+
+        card.addView(chromeWebView, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ));
+
+        root.addView(card, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        // Left, Right, Bottom resize handles
+        View leftEdge = new View(this);
+        root.addView(leftEdge, new FrameLayout.LayoutParams(
+            edgeThickness, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START
+        ));
+
+        View rightEdge = new View(this);
+        root.addView(rightEdge, new FrameLayout.LayoutParams(
+            edgeThickness, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END
+        ));
+
+        View bottomEdge = new View(this);
+        root.addView(bottomEdge, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, edgeThickness, Gravity.BOTTOM
+        ));
+
+        View cornerHandle = new View(this);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setColor(Color.parseColor("#42A5F5"));
+        handleBg.setCornerRadius(6 * density);
+        cornerHandle.setBackground(handleBg);
+        int cornerSize = (int) (22 * density);
+        root.addView(cornerHandle, new FrameLayout.LayoutParams(
+            cornerSize, cornerSize, Gravity.BOTTOM | Gravity.END
+        ));
+
+        chromeWindowParams = new WindowManager.LayoutParams(
+            initialW,
+            initialH,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        );
+        chromeWindowParams.gravity = Gravity.TOP | Gravity.START;
+        chromeWindowParams.x = (screenW - initialW) / 2;
+        chromeWindowParams.y = (int) (screenH * 0.12f);
+
+        // Drag header
+        header.setOnTouchListener(new View.OnTouchListener() {
+            private int startX, startY;
+            private float touchX, touchY;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = chromeWindowParams.x;
+                        startY = chromeWindowParams.y;
+                        touchX = event.getRawX();
+                        touchY = event.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        chromeWindowParams.x = Math.max(0, startX + (int) (event.getRawX() - touchX));
+                        chromeWindowParams.y = Math.max(0, startY + (int) (event.getRawY() - touchY));
+                        safeUpdateChromeWindow();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // Resize left
+        leftEdge.setOnTouchListener(new View.OnTouchListener() {
+            private int startW, startX;
+            private float touchX;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startW = chromeWindowParams.width;
+                        startX = chromeWindowParams.x;
+                        touchX = event.getRawX();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int dx = (int) (event.getRawX() - touchX);
+                        int newW = Math.max(minW, Math.min(screenW, startW - dx));
+                        chromeWindowParams.width = newW;
+                        chromeWindowParams.x = Math.max(0, startX + (startW - newW));
+                        safeUpdateChromeWindow();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // Resize right
+        rightEdge.setOnTouchListener(new View.OnTouchListener() {
+            private int startW;
+            private float touchX;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startW = chromeWindowParams.width;
+                        touchX = event.getRawX();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int newW = startW + (int) (event.getRawX() - touchX);
+                        chromeWindowParams.width = Math.max(minW, Math.min(screenW, newW));
+                        safeUpdateChromeWindow();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // Resize bottom
+        bottomEdge.setOnTouchListener(new View.OnTouchListener() {
+            private int startH;
+            private float touchY;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startH = chromeWindowParams.height;
+                        touchY = event.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int newH = startH + (int) (event.getRawY() - touchY);
+                        chromeWindowParams.height = Math.max(minH, Math.min(screenH, newH));
+                        safeUpdateChromeWindow();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // Resize corner
+        cornerHandle.setOnTouchListener(new View.OnTouchListener() {
+            private int startW, startH;
+            private float touchX, touchY;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startW = chromeWindowParams.width;
+                        startH = chromeWindowParams.height;
+                        touchX = event.getRawX();
+                        touchY = event.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int newW = startW + (int) (event.getRawX() - touchX);
+                        int newH = startH + (int) (event.getRawY() - touchY);
+                        chromeWindowParams.width = Math.max(minW, Math.min(screenW, newW));
+                        chromeWindowParams.height = Math.max(minH, Math.min(screenH, newH));
+                        safeUpdateChromeWindow();
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        chromeWindowView = root;
+        windowManager.addView(chromeWindowView, chromeWindowParams);
+    }
+
+    private void loadNormalizedUrl(String raw) {
+        if (chromeWebView == null) return;
+        String trimmed = raw == null ? "" : raw.trim();
+        if (trimmed.isEmpty()) return;
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            trimmed = "https://" + trimmed;
+        }
+        chromeWebView.loadUrl(trimmed);
+    }
+
+    private void setChromeWindowFocusable(boolean focusable) {
+        if (chromeWindowParams == null) return;
+        if (focusable) {
+            chromeWindowParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        } else {
+            chromeWindowParams.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        }
+        safeUpdateChromeWindow();
+    }
+
+    private void openUrlInRealChrome(String url) {
+        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+        intent.setPackage(CHROME_PKG);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "Chrome not available", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void safeUpdateChromeWindow() {
+        if (chromeWindowView != null && chromeWindowParams != null && windowManager != null) {
+            try {
+                windowManager.updateViewLayout(chromeWindowView, chromeWindowParams);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void removeChromeFloatingWindow() {
+        if (chromeWebView != null) {
+            try {
+                chromeWebView.stopLoading();
+                chromeWebView.destroy();
+            } catch (Exception ignored) {
+            }
+            chromeWebView = null;
+        }
+        if (chromeWindowView != null && windowManager != null) {
+            try {
+                windowManager.removeView(chromeWindowView);
+            } catch (Exception ignored) {
+            }
+            chromeWindowView = null;
+            chromeWindowParams = null;
+        }
     }
 
     private void openAppPopup(Button selectorBtn) {
@@ -497,6 +830,7 @@ public class FloatingSplitService extends Service {
 
     private void exitSplitToHomeKeepBubble() {
         removePicker();
+        removeChromeFloatingWindow();
         SplitAccessibilityService svc = SplitAccessibilityService.instance;
         if (svc != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
@@ -568,6 +902,7 @@ public class FloatingSplitService extends Service {
             a11yObserver = null;
         }
         removePicker();
+        removeChromeFloatingWindow();
         if (bubbleView != null && windowManager != null) {
             try {
                 windowManager.removeView(bubbleView);
