@@ -25,6 +25,8 @@ import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -87,6 +89,11 @@ public class FloatingSplitService extends Service {
 
         boolean isNone() {
             return packageName == null || packageName.isEmpty();
+        }
+
+        boolean isChrome() {
+            if (CHROME_PKG.equals(packageName)) return true;
+            return label != null && label.toLowerCase().contains("chrome");
         }
 
         @Override
@@ -379,7 +386,7 @@ public class FloatingSplitService extends Service {
         chromeWindowBtn.setText("2. Chrome Floating Window");
         chromeWindowBtn.setAllCaps(false);
         chromeWindowBtn.setOnClickListener(v -> {
-            if (selectedTopApp == null || !CHROME_PKG.equals(selectedTopApp.packageName)) {
+            if (selectedTopApp == null || !selectedTopApp.isChrome()) {
                 Toast.makeText(this, "Pick Chrome first", Toast.LENGTH_SHORT).show();
                 return;
             }
@@ -506,14 +513,36 @@ public class FloatingSplitService extends Service {
         WebSettings settings = chromeWebView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setLoadWithOverviewMode(true);
         settings.setUseWideViewPort(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        }
 
         chromeWebView.setWebChromeClient(new WebChromeClient());
         chromeWebView.setWebViewClient(new WebViewClient() {
+            private boolean retriedCacheMiss = false;
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 if (url != null) urlInput.setText(url);
+            }
+
+            @Override
+            public void onReceivedError(
+                WebView view,
+                WebResourceRequest request,
+                WebResourceError error
+            ) {
+                if (request != null && request.isForMainFrame() && !retriedCacheMiss) {
+                    String desc = error != null ? String.valueOf(error.getDescription()) : "";
+                    if (desc.contains("CACHE_MISS")) {
+                        retriedCacheMiss = true;
+                        view.postDelayed(() -> view.loadUrl(initialUrl), 400);
+                    }
+                }
             }
         });
         chromeWebView.loadUrl(initialUrl);
