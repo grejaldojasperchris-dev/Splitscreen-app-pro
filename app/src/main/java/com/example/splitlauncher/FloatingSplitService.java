@@ -8,9 +8,8 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
-import android.os.Handler;
 import android.os.IBinder;
-import android.os.Looper;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -166,7 +165,7 @@ public class FloatingSplitService extends Service {
         panel.setBackground(card);
 
         TextView title = new TextView(this);
-        title.setText("Pick 2 Apps (Top / Bottom)");
+        title.setText("Pick 2 Apps (2-Step Split)");
         title.setTextColor(Color.WHITE);
         title.setTextSize(16f);
         panel.addView(title);
@@ -187,17 +186,47 @@ public class FloatingSplitService extends Service {
         panel.addView(label("Bottom App"));
         panel.addView(bottomSpinner);
 
-        Button launchBtn = new Button(this);
-        launchBtn.setText("Open Split Screen");
-        launchBtn.setOnClickListener(v -> {
+        Button step1Btn = new Button(this);
+        step1Btn.setText("1. Launch Top + Recents");
+        step1Btn.setOnClickListener(v -> {
             AppEntry top = (AppEntry) topSpinner.getSelectedItem();
-            AppEntry bottom = (AppEntry) bottomSpinner.getSelectedItem();
-            if (top != null && bottom != null) {
-                launchSplit(top.packageName, bottom.packageName);
+            if (top == null) return;
+
+            SplitAccessibilityService svc = SplitAccessibilityService.instance;
+            if (svc == null) {
+                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
+                openAccessibilitySettings();
+                return;
+            }
+
+            if (!svc.launchTopAndRecents(top.packageName)) {
+                Toast.makeText(this, "Top app cannot be launched", Toast.LENGTH_SHORT).show();
+            } else {
                 removePicker();
             }
         });
-        panel.addView(launchBtn);
+        panel.addView(step1Btn);
+
+        Button step2Btn = new Button(this);
+        step2Btn.setText("2. Launch Bottom Adjacent");
+        step2Btn.setOnClickListener(v -> {
+            AppEntry bottom = (AppEntry) bottomSpinner.getSelectedItem();
+            if (bottom == null) return;
+
+            SplitAccessibilityService svc = SplitAccessibilityService.instance;
+            if (svc == null) {
+                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
+                openAccessibilitySettings();
+                return;
+            }
+
+            if (!svc.launchBottomAdjacent(bottom.packageName)) {
+                Toast.makeText(this, "Bottom app cannot be launched", Toast.LENGTH_SHORT).show();
+            } else {
+                removePicker();
+            }
+        });
+        panel.addView(step2Btn);
 
         Button closeAllBtn = new Button(this);
         closeAllBtn.setText("Close Everything");
@@ -219,6 +248,12 @@ public class FloatingSplitService extends Service {
         pickerVisible = true;
     }
 
+    private void openAccessibilitySettings() {
+        Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        startActivity(intent);
+    }
+
     private TextView label(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
@@ -234,23 +269,6 @@ public class FloatingSplitService extends Service {
                 return;
             }
         }
-    }
-
-    private void launchSplit(String topPkg, String bottomPkg) {
-        PackageManager pm = getPackageManager();
-        Intent topIntent = pm.getLaunchIntentForPackage(topPkg);
-        Intent bottomIntent = pm.getLaunchIntentForPackage(bottomPkg);
-
-        if (topIntent == null || bottomIntent == null) {
-            Toast.makeText(this, "Selected app cannot be launched", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        topIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
-        bottomIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
-
-        startActivity(topIntent);
-        new Handler(Looper.getMainLooper()).postDelayed(() -> startActivity(bottomIntent), 600);
     }
 
     private void removePicker() {
