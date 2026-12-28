@@ -8,7 +8,9 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -33,15 +35,27 @@ public class FloatingSplitService extends Service {
     private View bubbleView;
     private View pickerView;
     private boolean pickerVisible = false;
+    private boolean launchingSequence = false;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private static class AppEntry {
         final String label;
         final String packageName;
+
         AppEntry(String label, String packageName) {
             this.label = label;
             this.packageName = packageName;
         }
-        @Override public String toString() { return label; }
+
+        boolean isNone() {
+            return packageName == null || packageName.isEmpty();
+        }
+
+        @Override
+        public String toString() {
+            return label;
+        }
     }
 
     private final List<AppEntry> installedApps = new ArrayList<>();
@@ -61,19 +75,24 @@ public class FloatingSplitService extends Service {
     }
 
     private void loadLaunchableApps() {
+        installedApps.clear();
+        installedApps.add(new AppEntry("None", ""));
+
         PackageManager pm = getPackageManager();
         Intent query = new Intent(Intent.ACTION_MAIN, null);
         query.addCategory(Intent.CATEGORY_LAUNCHER);
 
         List<ResolveInfo> list = pm.queryIntentActivities(query, 0);
+        List<AppEntry> found = new ArrayList<>();
         for (ResolveInfo info : list) {
             String pkg = info.activityInfo.packageName;
             if (pkg.equals(getPackageName())) continue;
             String label = info.loadLabel(pm).toString();
-            installedApps.add(new AppEntry(label, pkg));
+            found.add(new AppEntry(label, pkg));
         }
 
-        Collections.sort(installedApps, Comparator.comparing(a -> a.label.toLowerCase()));
+        Collections.sort(found, Comparator.comparing(a -> a.label.toLowerCase()));
+        installedApps.addAll(found);
     }
 
     private int overlayType() {
@@ -165,7 +184,7 @@ public class FloatingSplitService extends Service {
         panel.setBackground(card);
 
         TextView title = new TextView(this);
-        title.setText("Pick 2 Apps (2-Step Split)");
+        title.setText("Pick Apps (None = Unset)");
         title.setTextColor(Color.WHITE);
         title.setTextSize(16f);
         panel.addView(title);
@@ -178,8 +197,8 @@ public class FloatingSplitService extends Service {
         topSpinner.setAdapter(adapter);
         bottomSpinner.setAdapter(adapter);
 
-        selectPackage(topSpinner, "com.roblox.client");
-        selectPackage(bottomSpinner, "com.facebook.katana");
+        topSpinner.setSelection(0);
+        bottomSpinner.setSelection(0);
 
         panel.addView(label("Top App"));
         panel.addView(topSpinner);
@@ -190,14 +209,13 @@ public class FloatingSplitService extends Service {
         step1Btn.setText("1. Launch Top + Recents");
         step1Btn.setOnClickListener(v -> {
             AppEntry top = (AppEntry) topSpinner.getSelectedItem();
-            if (top == null) return;
-
-            SplitAccessibilityService svc = SplitAccessibilityService.instance;
-            if (svc == null) {
-                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
-                openAccessibilitySettings();
+            if (top == null || top.isNone()) {
+                Toast.makeText(this, "Top App is None", Toast.LENGTH_SHORT).show();
                 return;
             }
+
+            SplitAccessibilityService svc = requireService();
+            if (svc == null) return;
 
             if (!svc.launchTopAndRecents(top.packageName)) {
                 Toast.makeText(this, "Top app cannot be launched", Toast.LENGTH_SHORT).show();
@@ -211,14 +229,13 @@ public class FloatingSplitService extends Service {
         step2Btn.setText("2. Launch Bottom Adjacent");
         step2Btn.setOnClickListener(v -> {
             AppEntry bottom = (AppEntry) bottomSpinner.getSelectedItem();
-            if (bottom == null) return;
-
-            SplitAccessibilityService svc = SplitAccessibilityService.instance;
-            if (svc == null) {
-                Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
-                openAccessibilitySettings();
+            if (bottom == null || bottom.isNone()) {
+                Toast.makeText(this, "Bottom App is None", Toast.LENGTH_SHORT).show();
                 return;
             }
+
+            SplitAccessibilityService svc = requireService();
+            if (svc == null) return;
 
             if (!svc.launchBottomAdjacent(bottom.packageName)) {
                 Toast.makeText(this, "Bottom app cannot be launched", Toast.LENGTH_SHORT).show();
@@ -227,6 +244,52 @@ public class FloatingSplitService extends Service {
             }
         });
         panel.addView(step2Btn);
+
+        Button openBothBtn = new Button(this);
+        openBothBtn.setText("Open Both (1 Top, 2 Bottom)");
+        openBothBtn.setOnClickListener(v -> {
+            if (launchingSequence) return;
+
+            AppEntry top = (AppEntry) topSpinner.getSelectedItem();
+            AppEntry bottom = (AppEntry) bottomSpinner.getSelectedItem();
+
+            boolean hasTop = top != null && !top.isNone();
+            boolean hasBottom = bottom != null && !bottom.isNone();
+
+            if (!hasTop && !hasBottom) {
+                Toast.makeText(this, "Both slots are None", Toast.LENGTH_SHORT).show();
+                return;
+            }
+
+            SplitAccessibilityService svc = requireService();
+            if (svc == null) return;
+
+            launchingSequence = true;
+            mainHandler.removeCallbacksAndMessages(null);
+            removePicker();
+
+            if (hasTop && !hasBottom) {
+                svc.launchTopAndRecents(top.packageName);
+                launchingSequence = false;
+                return;
+            }
+
+            if (!hasTop) {
+                svc.launchBottomAdjacent(bottom.packageName);
+                launchingSequence = false;
+                return;
+            }
+
+            svc.launchTopAndRecents(top.packageName);
+            mainHandler.postDelayed(() -> {
+                SplitAccessibilityService current = SplitAccessibilityService.instance;
+                if (current != null) {
+                    current.launchBottomAdjacent(bottom.packageName);
+                }
+                launchingSequence = false;
+            }, 2200);
+        });
+        panel.addView(openBothBtn);
 
         Button closeAllBtn = new Button(this);
         closeAllBtn.setText("Close Everything");
@@ -248,6 +311,15 @@ public class FloatingSplitService extends Service {
         pickerVisible = true;
     }
 
+    private SplitAccessibilityService requireService() {
+        SplitAccessibilityService svc = SplitAccessibilityService.instance;
+        if (svc == null) {
+            Toast.makeText(this, "Turn on SplitLauncher in Accessibility", Toast.LENGTH_LONG).show();
+            openAccessibilitySettings();
+        }
+        return svc;
+    }
+
     private void openAccessibilitySettings() {
         Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -262,15 +334,6 @@ public class FloatingSplitService extends Service {
         return tv;
     }
 
-    private void selectPackage(Spinner spinner, String pkg) {
-        for (int i = 0; i < installedApps.size(); i++) {
-            if (installedApps.get(i).packageName.equals(pkg)) {
-                spinner.setSelection(i);
-                return;
-            }
-        }
-    }
-
     private void removePicker() {
         if (pickerView != null) {
             windowManager.removeView(pickerView);
@@ -283,6 +346,8 @@ public class FloatingSplitService extends Service {
     public void onDestroy() {
         super.onDestroy();
         isRunning = false;
+        launchingSequence = false;
+        mainHandler.removeCallbacksAndMessages(null);
         removePicker();
         if (bubbleView != null) {
             windowManager.removeView(bubbleView);
