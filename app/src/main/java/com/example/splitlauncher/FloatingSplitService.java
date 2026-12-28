@@ -246,18 +246,15 @@ public class FloatingSplitService extends Service {
         panel.addView(step2Btn);
 
         Button openBothBtn = new Button(this);
-        openBothBtn.setText("Open Both (1 Top, 2 Bottom)");
+        openBothBtn.setText("Open Both (Start Split)");
         openBothBtn.setOnClickListener(v -> {
             if (launchingSequence) return;
 
             AppEntry top = (AppEntry) topSpinner.getSelectedItem();
-            AppEntry bottom = (AppEntry) bottomSpinner.getSelectedItem();
-
             boolean hasTop = top != null && !top.isNone();
-            boolean hasBottom = bottom != null && !bottom.isNone();
 
-            if (!hasTop && !hasBottom) {
-                Toast.makeText(this, "Both slots are None", Toast.LENGTH_SHORT).show();
+            if (!hasTop) {
+                Toast.makeText(this, "Pick a Top App first (None)", Toast.LENGTH_SHORT).show();
                 return;
             }
 
@@ -268,26 +265,9 @@ public class FloatingSplitService extends Service {
             mainHandler.removeCallbacksAndMessages(null);
             removePicker();
 
-            if (hasTop && !hasBottom) {
-                svc.launchTopAndRecents(top.packageName);
-                launchingSequence = false;
-                return;
-            }
-
-            if (!hasTop) {
-                svc.launchBottomAdjacent(bottom.packageName);
-                launchingSequence = false;
-                return;
-            }
-
             svc.launchTopAndRecents(top.packageName);
-            mainHandler.postDelayed(() -> {
-                SplitAccessibilityService current = SplitAccessibilityService.instance;
-                if (current != null) {
-                    current.launchBottomAdjacent(bottom.packageName);
-                }
-                launchingSequence = false;
-            }, 2200);
+            Toast.makeText(this, "Dock top in Recents, then tap 2. Launch Bottom", Toast.LENGTH_LONG).show();
+            launchingSequence = false;
         });
         panel.addView(openBothBtn);
 
