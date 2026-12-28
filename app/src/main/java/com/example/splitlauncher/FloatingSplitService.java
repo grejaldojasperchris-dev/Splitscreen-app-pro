@@ -1,8 +1,6 @@
 package com.example.splitlauncher;
 
-import android.app.ActivityManager;
 import android.app.Service;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -35,6 +33,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class FloatingSplitService extends Service {
+
+    public static boolean isRunning = false;
 
     private static final String PREFS_NAME = "split_launcher_prefs";
     private static final String KEY_TOP_PKG = "top_pkg";
@@ -80,6 +80,7 @@ public class FloatingSplitService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        isRunning = true;
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         loadInstalledPackages();
@@ -89,6 +90,7 @@ public class FloatingSplitService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        isRunning = true;
         if (intent != null && intent.getAction() != null) {
             String action = intent.getAction();
             if ("ACTION_A11Y_CONNECTED".equals(action)) {
@@ -335,7 +337,6 @@ public class FloatingSplitService extends Service {
     }
 
     private void clearLocalDataAndOpenAppInfo() {
-        // 1. Wipe SplitLauncher's own prefs & cache directories
         prefs.edit().clear().commit();
         deleteRecursive(getCacheDir());
         if (getExternalCacheDir() != null) {
@@ -347,7 +348,6 @@ public class FloatingSplitService extends Service {
         Toast.makeText(this, "Local data cleared — tap Storage > Clear data", Toast.LENGTH_LONG).show();
         removePickerOverlay();
 
-        // 2. Open MIUI App info page so Clear data can be triggered immediately
         Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
         intent.setData(Uri.fromParts("package", getPackageName(), null));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -405,6 +405,7 @@ public class FloatingSplitService extends Service {
 
     @Override
     public void onDestroy() {
+        isRunning = false;
         mainHandler.removeCallbacks(rebindWatcher);
         removePickerOverlay();
         if (bubbleView != null) {
