@@ -31,32 +31,41 @@ public class SplitAccessibilityService extends AccessibilityService {
         instance = null;
     }
 
-    public boolean launchSplitPair(String topPkg, String bottomPkg) {
+    public boolean launchTopAndRecents(String topPkg) {
         PackageManager pm = getPackageManager();
         Intent topIntent = pm.getLaunchIntentForPackage(topPkg);
-        Intent bottomIntent = pm.getLaunchIntentForPackage(bottomPkg);
-        if (topIntent == null || bottomIntent == null) return false;
+        if (topIntent == null) return false;
 
         topIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        bottomIntent.addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK |
-            Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT |
-            Intent.FLAG_ACTIVITY_MULTIPLE_TASK
-        );
-
-        Handler h = new Handler(Looper.getMainLooper());
         startActivity(topIntent);
 
-        h.postDelayed(() -> {
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 boolean toggled = performGlobalAction(GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN);
                 if (!toggled) {
                     performGlobalAction(GLOBAL_ACTION_RECENTS);
                 }
             }
-            h.postDelayed(() -> startActivity(bottomIntent), 600);
-        }, 700);
+        }, 800);
 
         return true;
+    }
+
+    public boolean launchBottomAdjacent(String bottomPkg) {
+        PackageManager pm = getPackageManager();
+        Intent bottomIntent = pm.getLaunchIntentForPackage(bottomPkg);
+        if (bottomIntent == null) return false;
+
+        bottomIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK |
+            Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT |
+            Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+        );
+        startActivity(bottomIntent);
+        return true;
+    }
+
+    public boolean launchSplitPair(String topPkg, String bottomPkg) {
+        return launchTopAndRecents(topPkg);
     }
 }
