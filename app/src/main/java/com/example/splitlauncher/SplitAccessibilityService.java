@@ -70,17 +70,12 @@ public class SplitAccessibilityService extends AccessibilityService {
         Intent bottomIntent = pm.getLaunchIntentForPackage(bottomPkg);
         if (bottomIntent == null) return false;
 
-        bottomIntent.addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK |
-            Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT |
-            Intent.FLAG_ACTIVITY_MULTIPLE_TASK
-        );
-        try {
-            startActivity(bottomIntent);
-            return true;
-        } catch (Exception e) {
-            return false;
+        // MIUI 12.5 ignores LAUNCH_ADJACENT from background services and routes
+        // the intent to the top/fullscreen stack; open Recents to pick the bottom pane.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            return performGlobalAction(GLOBAL_ACTION_RECENTS);
         }
+        return false;
     }
 
     public boolean launchSplitPair(String topPkg, String bottomPkg) {
